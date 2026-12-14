@@ -3,12 +3,15 @@ package com.raseel.app;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Message;
 import android.view.Gravity;
 import android.view.WindowInsets;
 import android.view.View;
@@ -38,13 +41,15 @@ import java.net.URL;
 
 public class MainActivity extends Activity {
     private static final String HOME = "https://raseel.pages.dev/";
-    private static final String VERSION = "1.0.5";
+    private static final String VERSION = "1.0.6";
     private static final String UPDATE_API =
         "https://api.github.com/repos/eslamfifty40-byte/Raseel-updates/releases/latest";
     private WebView webView;
     private ValueCallback<Uri[]> fileCallback;
     private PermissionRequest pendingPermission;
     private AlertDialog updateDialog;
+    private String suppressUrl; // https fallback we load ourselves: don't re-intercept
+    private boolean installLaunched; // avoid double-launching the installer on resume
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -123,7 +128,7 @@ public class MainActivity extends Activity {
         s.setUseWideViewPort(true);
         s.setSupportZoom(false);
         s.setJavaScriptCanOpenWindowsAutomatically(true);
-        s.setSupportMultipleWindows(false);
+        s.setSupportMultipleWindows(true); // window.open -> onCreateWindow -> handleUrl
         String ua = s.getUserAgentString();
         if (ua != null) s.setUserAgentString(ua.replace("; wv", "") + " RaseelApp/" + VERSION);
         CookieManager cm = CookieManager.getInstance();
@@ -154,6 +159,32 @@ public class MainActivity extends Activity {
             }
         });
         webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onCreateWindow(WebView view, boolean isDialog,
+                                          boolean isUserGesture, Message resultMsg) {
+                // window.open()/target=_blank (e.g. "ابعتها تيليجرام" share):
+                // route the first URL through the same deep-link handler
+                // instead of silently dropping it.
+                WebView popup = new WebView(MainActivity.this);
+                popup.setWebViewClient(new WebViewClient() {
+                    @Override
+                    public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
+                        String u = req.getUrl().toString();
+                        if (!handleUrl(u)) webView.loadUrl(u);
+                        return true;
+                    }
+                    @Override
+                    public boolean shouldOverrideUrlLoading(WebView v, String u) {
+                        if (!handleUrl(u)) webView.loadUrl(u);
+                        return true;
+                    }
+                });
+                WebView.WebViewTransport transport =
+                    (WebView.WebViewTransport) resultMsg.obj;
+                transport.setWebView(popup);
+                resultMsg.sendToTarget();
+                return true;
+            }
             @Override
             public void onPermissionRequest(final PermissionRequest request) {
                 String[] need = new String[request.getResources().length];
@@ -201,29 +232,293 @@ public class MainActivity extends Activity {
         checkUpdate(false);
     }
 
+    // Deep links (owner bug 2026-12-14, v1.0.5): "ابعتها تيليجرام" toasted
+    // "التطبيق المطلوب مش موجود" because tg:/intent: URLs were fired as-is
+    // and any failure was a dead-end toast. Now: try the target app first,
+    // always fall back to the https equivalent (browser/WebView) when one
+    // exists, and only toast when there is truly no fallback.
     private boolean handleUrl(String url) {
         if (url == null) return false;
+        if (url.equals(suppressUrl)) { suppressUrl = null; return false; }
         String u = url.toLowerCase();
-        if (u.contains(".apk")) { downloadAndInstall(url); return true; }
-        boolean external = u.startsWith("tg:") || u.startsWith("whatsapp:")
-            || u.startsWith("tel:") || u.startsWith("mailto:") || u.startsWith("sms:")
-            || u.startsWith("intent:") || u.startsWith("market:")
-            || u.contains("://t.me/") || u.contains("://telegram.me/")
-            || u.contains("wa.me/") || u.contains("api.whatsapp.com")
-            || u.contains("://m.me/") || u.contains("messenger.com")
-            || u.contains("facebook.com/sharer") || u.contains("facebook.com/dialog");
-        if (external) { openExternal(url); return true; }
-        return false;
+        if ((u.startsWith("http://") || u.startsWith("https://")) && u.contains(".apk")) {
+            downloadAndInstall(url); return true;
+        }
+        Uri uri;
+        try { uri = Uri.parse(url); } catch (Exception e) { return false; }
+        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase();
+        String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase();
+
+        if (scheme.equals("tg") || scheme.equals("telegram")) {
+            if (tryStart(viewIntent(url))) return true;      // Telegram app
+            String https = telegramHttpsFallback(uri);        // else https
+            if (https != null) { openHttpsFallback(https); return true; }
+            toastNoApp(); return true;
+        }
+        if (scheme.equals("intent")) {
+            openIntentUri(url); return true;
+        }
+        if (scheme.equals("whatsapp")) {
+            if (tryStart(viewIntent(url))) return true;
+            String https = whatsappHttpsFallback(uri);
+            if (https != null) { openHttpsFallback(https); return true; }
+            toastNoApp(); return true;
+        }
+        if (scheme.equals("market")) {
+            if (tryStart(viewIntent(url))) return true;
+            String https = marketHttpsFallback(uri);
+            if (https != null) { openHttpsFallback(https); return true; }
+            toastNoApp(); return true;
+        }
+        if (scheme.equals("tel") || scheme.equals("mailto") || scheme.equals("sms")
+                || scheme.equals("smsto") || scheme.equals("geo")) {
+            if (!tryStart(viewIntent(url))) toastNoApp(); // no https equivalent
+            return true;
+        }
+        if (scheme.equals("http") || scheme.equals("https")) {
+            if (host.equals("t.me") || host.equals("telegram.me")
+                    || host.equals("telegram.dog") || host.endsWith(".t.me")) {
+                String tg = telegramDeepLink(uri);
+                if (tg != null && tryStart(viewIntent(tg))) return true;
+                return false; // no Telegram app: load the https page in WebView
+            }
+            if (host.equals("wa.me") || host.equals("api.whatsapp.com")
+                    || host.equals("chat.whatsapp.com")) {
+                String wa = whatsappDeepLink(uri);
+                if (wa != null && tryStart(viewIntent(wa))) return true;
+                return false; // load wa.me page in WebView as fallback
+            }
+            if (host.equals("m.me") || host.endsWith("messenger.com")
+                    || (host.endsWith("facebook.com")
+                        && (u.contains("/sharer") || u.contains("/dialog")))) {
+                if (tryStart(viewIntent(url))) return true;
+                return false; // fallback: load in WebView, never toast
+            }
+            return false; // normal web navigation stays in the WebView
+        }
+        if (scheme.equals("about") || scheme.equals("data") || scheme.equals("blob")
+                || scheme.equals("javascript") || scheme.equals("file")
+                || scheme.equals("content")) {
+            return false;
+        }
+        // Unknown app scheme: try it, toast only if nothing handles it.
+        if (!tryStart(viewIntent(url))) toastNoApp();
+        return true;
     }
 
-    private void openExternal(String url) {
-        try {
-            Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            startActivity(i);
-        } catch (Exception e) {
-            Toast.makeText(this, "التطبيق المطلوب مش موجود على الموبايل", Toast.LENGTH_LONG).show();
+    private Intent viewIntent(String url) {
+        return new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+    }
+
+    private boolean tryStart(Intent i) {
+        try { startActivity(i); return true; }
+        catch (ActivityNotFoundException e) { return false; }
+        catch (Exception e) { return false; }
+    }
+
+    private void toastNoApp() {
+        Toast.makeText(this, "التطبيق المطلوب مش موجود على الموبايل",
+            Toast.LENGTH_LONG).show();
+    }
+
+    // https fallback: browser first (its t.me/wa.me page works and offers
+    // the app), WebView if no browser handles it. Never a dead-end toast.
+    private void openHttpsFallback(String https) {
+        if (tryStart(viewIntent(https))) return;
+        suppressUrl = https;
+        webView.loadUrl(https);
+    }
+
+    private void openExternal(String url) { // download listener fallback
+        if (url == null) return;
+        if (!handleUrl(url)) { suppressUrl = url; webView.loadUrl(url); }
+    }
+
+    // intent://...#Intent;scheme=tg;package=org.telegram.messenger;
+    //   S.browser_fallback_url=https%3A%2F%2Ft.me%2F...;end
+    private void openIntentUri(String url) {
+        Intent intent = null;
+        try { intent = Intent.parseUri(url, Intent.URI_INTENT_SCHEME); }
+        catch (Exception e) { /* fall through */ }
+        if (intent != null) {
+            intent.addCategory(Intent.CATEGORY_BROWSABLE);
+            intent.setComponent(null);
+            if (tryStart(intent)) return;
+            String fallback = intent.getStringExtra("browser_fallback_url");
+            if (fallback != null && (fallback.startsWith("https://")
+                    || fallback.startsWith("http://"))) {
+                // The fallback may itself be a t.me link: route it through
+                // handleUrl so Telegram still gets first try via tg://.
+                if (!handleUrl(fallback)) { suppressUrl = fallback; webView.loadUrl(fallback); }
+                return;
+            }
+            if (intent.getPackage() != null) { // app missing: retry unpinned
+                intent.setPackage(null);
+                if (tryStart(intent)) return;
+            }
+            Uri data = intent.getData();
+            if (data != null && ("https".equals(data.getScheme())
+                    || "http".equals(data.getScheme()))) {
+                if (!handleUrl(data.toString())) {
+                    suppressUrl = data.toString(); webView.loadUrl(data.toString());
+                }
+                return;
+            }
+            if (data != null && ("tg".equals(data.getScheme())
+                    || "telegram".equals(data.getScheme()))) {
+                String https = telegramHttpsFallback(data);
+                if (https != null) { openHttpsFallback(https); return; }
+            }
         }
+        toastNoApp();
+    }
+
+    private String queryExcept(Uri uri, String... skip) {
+        StringBuilder sb = new StringBuilder();
+        try {
+            for (String name : uri.getQueryParameterNames()) {
+                boolean drop = false;
+                for (String k : skip) if (k.equals(name)) drop = true;
+                if (drop) continue;
+                String v = uri.getQueryParameter(name);
+                sb.append(sb.length() == 0 ? '?' : '&')
+                  .append(Uri.encode(name)).append('=')
+                  .append(Uri.encode(v == null ? "" : v));
+            }
+        } catch (Exception e) { /* opaque uri */ }
+        return sb.toString();
+    }
+
+    // tg://resolve?domain=X&start=Y -> https://t.me/X?start=Y, etc.
+    private String telegramHttpsFallback(Uri uri) {
+        String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase();
+        try {
+            if (host.equals("resolve")) {
+                String domain = uri.getQueryParameter("domain");
+                if (domain == null || domain.length() == 0) return null;
+                if (domain.startsWith("@")) domain = domain.substring(1);
+                if (domain.equals("share")) // tg://resolve?domain=share&url=&text=
+                    return "https://t.me/share/url" + queryExcept(uri, "domain");
+                return "https://t.me/" + Uri.encode(domain) + queryExcept(uri, "domain");
+            }
+            if (host.equals("join")) {
+                String invite = uri.getQueryParameter("invite");
+                if (invite != null) return "https://t.me/+" + Uri.encode(invite);
+            }
+            if (host.equals("msg_url") || host.equals("share")) {
+                return "https://t.me/share/url" + queryExcept(uri);
+            }
+            if (host.equals("msg")) {
+                String text = uri.getQueryParameter("text");
+                return "https://t.me/share/url?text="
+                    + Uri.encode(text == null ? "" : text);
+            }
+            if (host.equals("privatepost")) {
+                String channel = uri.getQueryParameter("channel");
+                String post = uri.getQueryParameter("post");
+                if (channel != null && post != null)
+                    return "https://t.me/c/" + Uri.encode(channel) + "/" + Uri.encode(post);
+            }
+            if (host.equals("addstickers") || host.equals("addtheme")
+                    || host.equals("addemoji") || host.equals("addlist")) {
+                String set = uri.getQueryParameter("set");
+                if (set == null) set = uri.getQueryParameter("slug");
+                if (set != null) return "https://t.me/" + host + "/" + Uri.encode(set);
+            }
+            if (host.equals("socks") || host.equals("proxy")) {
+                return "https://t.me/" + host + queryExcept(uri);
+            }
+        } catch (Exception e) { /* no fallback */ }
+        return null;
+    }
+
+    // https://t.me/X?start=Y -> tg://resolve?domain=X&start=Y, etc.
+    private String telegramDeepLink(Uri uri) {
+        java.util.List<String> seg = uri.getPathSegments();
+        if (seg == null || seg.isEmpty()) return null;
+        String first = seg.get(0);
+        try {
+            if (first.startsWith("+"))
+                return "tg://join?invite=" + Uri.encode(first.substring(1));
+            if (first.equals("joinchat") && seg.size() > 1)
+                return "tg://join?invite=" + Uri.encode(seg.get(1));
+            if (first.equals("share"))
+                return "tg://msg_url" + queryExcept(uri);
+            if (first.equals("c") && seg.size() > 2)
+                return "tg://privatepost?channel=" + Uri.encode(seg.get(1))
+                    + "&post=" + Uri.encode(seg.get(2));
+            if ((first.equals("addstickers") || first.equals("addtheme")
+                    || first.equals("addemoji") || first.equals("addlist"))
+                    && seg.size() > 1)
+                return "tg://" + first + "?set=" + Uri.encode(seg.get(1));
+            if (first.equals("s") && seg.size() > 1) first = seg.get(1); // /s/channel preview
+            String q = queryExcept(uri);
+            if (seg.size() > 1 && seg.get(seg.size() - 1).matches("[0-9]+")
+                    && !first.equals(seg.get(seg.size() - 1))) {
+                String post = seg.get(seg.size() - 1);
+                q = (q.length() == 0 ? "?" : q + "&") + "post=" + post;
+            }
+            return "tg://resolve?domain=" + Uri.encode(first)
+                + q.replaceFirst("^\\?", "&");
+        } catch (Exception e) { return null; }
+    }
+
+    private String whatsappHttpsFallback(Uri uri) {
+        String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase();
+        try {
+            if (host.equals("send")) {
+                String phone = uri.getQueryParameter("phone");
+                String text = uri.getQueryParameter("text");
+                String base = "https://wa.me/"
+                    + (phone == null ? "" : phone.replaceAll("[^0-9]", ""));
+                return text == null ? base : base + "?text=" + Uri.encode(text);
+            }
+            if (host.equals("chat")) {
+                String code = uri.getQueryParameter("code");
+                if (code != null) return "https://chat.whatsapp.com/" + Uri.encode(code);
+            }
+        } catch (Exception e) { /* no fallback */ }
+        return null;
+    }
+
+    private String whatsappDeepLink(Uri uri) {
+        String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase();
+        try {
+            if (host.equals("chat.whatsapp.com")) {
+                java.util.List<String> seg = uri.getPathSegments();
+                if (seg != null && !seg.isEmpty())
+                    return "whatsapp://chat?code=" + Uri.encode(seg.get(0));
+                return null;
+            }
+            String phone = uri.getQueryParameter("phone");
+            if (phone == null && host.equals("wa.me")) {
+                java.util.List<String> seg = uri.getPathSegments();
+                if (seg != null && !seg.isEmpty()) phone = seg.get(0);
+            }
+            String text = uri.getQueryParameter("text");
+            StringBuilder sb = new StringBuilder("whatsapp://send?");
+            if (phone != null) sb.append("phone=")
+                .append(Uri.encode(phone.replaceAll("[^0-9+]", ""))).append('&');
+            if (text != null) sb.append("text=").append(Uri.encode(text));
+            return sb.toString();
+        } catch (Exception e) { return null; }
+    }
+
+    private String marketHttpsFallback(Uri uri) {
+        String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase();
+        try {
+            if (host.equals("details")) {
+                String id = uri.getQueryParameter("id");
+                if (id != null)
+                    return "https://play.google.com/store/apps/details?id=" + Uri.encode(id);
+            }
+            if (host.equals("search")) {
+                String q = uri.getQueryParameter("q");
+                if (q != null)
+                    return "https://play.google.com/store/search?q=" + Uri.encode(q) + "&c=apps";
+            }
+        } catch (Exception e) { /* no fallback */ }
+        return null;
     }
 
     @Override
@@ -279,6 +574,7 @@ public class MainActivity extends Activity {
                     final String apkUrl = apk;
                     runOnUiThread(new Runnable() {
                         @Override public void run() {
+                            if (downloading || installLaunched) return;
                             if (apkUrl != null && newer(tag, VERSION)) {
                                 // Mandatory update gate (owner order): newer version
                                 // blocks the app until updated; latest = no popup.
@@ -320,6 +616,7 @@ public class MainActivity extends Activity {
     private void downloadAndInstall(final String apkUrl) {
         if (downloading) return;
         downloading = true;
+        if (updateDialog != null && updateDialog.isShowing()) updateDialog.dismiss();
         final ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         bar.setMax(100); bar.setProgress(0);
         int pad = Math.round(24 * getResources().getDisplayMetrics().density);
@@ -383,7 +680,7 @@ public class MainActivity extends Activity {
                     runOnUiThread(new Runnable() { @Override public void run() {
                         downloading = false;
                         dlg.dismiss();
-                        promptInstall();
+                        launchInstall();
                     }});
                 } catch (final Exception e) {
                     runOnUiThread(new Runnable() { @Override public void run() {
@@ -397,31 +694,50 @@ public class MainActivity extends Activity {
         }).start();
     }
 
-    private void promptInstall() {
-        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
-            new AlertDialog.Builder(this)
-                .setTitle("تثبيت التحديث")
-                .setMessage("التحديث اتحمّل جوه البرنامج. اسمح بتثبيت التطبيقات من Raseel مرة واحدة وبعدين ارجع دوس تحديث.")
-                .setCancelable(false)
-                .setPositiveButton("اسمح", new android.content.DialogInterface.OnClickListener() {
-                    @Override public void onClick(android.content.DialogInterface d, int w) {
-                        try {
-                            startActivity(new Intent(
-                                android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                                Uri.parse("package:" + getPackageName())));
-                        } catch (Exception e) { }
-                    }
-                })
-                .show();
+    private File updateApkFile() {
+        return new File(new File(getCacheDir(), "update"), "Raseel.apk");
+    }
+
+    private boolean canInstall() {
+        return Build.VERSION.SDK_INT < 26
+            || getPackageManager().canRequestPackageInstalls();
+    }
+
+    // Tap update -> download inside the program -> install immediately.
+    // No extra "اسمح" dialog of ours: the one-time install-unknown-apps
+    // permission is an Android OS requirement, so we go straight to that
+    // system screen once, remember the pending install, and onResume
+    // launches the installer by itself the moment permission is granted.
+    private void launchInstall() {
+        File apk = updateApkFile();
+        if (!apk.exists() || apk.length() < 100000) return;
+        if (!canInstall()) {
+            getSharedPreferences("raseel_update", MODE_PRIVATE).edit()
+                .putBoolean("pending_install", true).apply();
+            Toast.makeText(this,
+                "اسمح مرة واحدة بتثبيت التطبيقات من Raseel، والتثبيت هيكمل لوحده",
+                Toast.LENGTH_LONG).show();
+            Intent settings = new Intent(
+                android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:" + getPackageName()));
+            if (!tryStart(settings)
+                    && !tryStart(new Intent(
+                        android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES))) {
+                tryStart(new Intent(android.provider.Settings.ACTION_SECURITY_SETTINGS));
+            }
             return;
         }
+        getSharedPreferences("raseel_update", MODE_PRIVATE).edit()
+            .putBoolean("pending_install", false).apply();
         try {
             Uri uri = Uri.parse("content://com.raseel.app.updateprovider/Raseel.apk");
             Intent i = new Intent(Intent.ACTION_VIEW);
             i.setDataAndType(uri, "application/vnd.android.package-archive");
             i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            installLaunched = true;
             startActivity(i);
         } catch (Exception e) {
+            installLaunched = false;
             Toast.makeText(this, "مش قادر يفتح التثبيت", Toast.LENGTH_LONG).show();
         }
     }
@@ -453,6 +769,19 @@ public class MainActivity extends Activity {
         CookieManager.getInstance().flush();
         super.onPause();
     }
-    @Override protected void onResume() { super.onResume(); if (webView != null) webView.onResume(); checkUpdate(false); }
+    @Override protected void onResume() {
+        super.onResume();
+        if (webView != null) webView.onResume();
+        // Auto-resume: permission just granted in system settings ->
+        // launch the installer immediately, no extra tap or dialog.
+        SharedPreferences prefs = getSharedPreferences("raseel_update", MODE_PRIVATE);
+        if (prefs.getBoolean("pending_install", false) && canInstall()
+                && updateApkFile().exists() && updateApkFile().length() >= 100000) {
+            launchInstall();
+            return; // installer is opening; mandatory check runs on next resume
+        }
+        if (!installLaunched) checkUpdate(false);
+        installLaunched = false;
+    }
     @Override protected void onDestroy() { if (webView != null) webView.destroy(); super.onDestroy(); }
 }
