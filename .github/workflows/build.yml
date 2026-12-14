@@ -1,0 +1,43 @@
+name: Build Raseel APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android SDK pieces
+        run: |
+          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
+      - name: Restore signing keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.RASEEL_KEYSTORE_B64 }}
+        run: |
+          mkdir -p "$HOME/workspace/fleet-keys"
+          echo "$KEYSTORE_B64" | base64 -d > "$HOME/workspace/fleet-keys/raseel.keystore"
+      - name: Build APK
+        run: bash build.sh
+      - name: Read version
+        id: ver
+        run: |
+          V=$(grep -o 'android:versionName="[^"]*"' app/src/main/AndroidManifest.xml | cut -d'"' -f2)
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v${{ steps.ver.outputs.version }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" Raseel.apk --clobber
+          else
+            gh release create "$TAG" Raseel.apk --title "Raseel $TAG" --notes "Raseel Android app $TAG"
+          fi
