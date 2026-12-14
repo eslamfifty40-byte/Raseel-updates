@@ -33,12 +33,13 @@ import java.net.URL;
 
 public class MainActivity extends Activity {
     private static final String HOME = "https://raseel.pages.dev/";
-    private static final String VERSION = "1.0.2";
+    private static final String VERSION = "1.0.3";
     private static final String UPDATE_API =
         "https://api.github.com/repos/eslamfifty40-byte/Raseel-updates/releases/latest";
     private WebView webView;
     private ValueCallback<Uri[]> fileCallback;
     private PermissionRequest pendingPermission;
+    private AlertDialog updateDialog;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -257,12 +258,23 @@ public class MainActivity extends Activity {
                     runOnUiThread(new Runnable() {
                         @Override public void run() {
                             if (apkUrl != null && newer(tag, VERSION)) {
-                                new AlertDialog.Builder(MainActivity.this)
-                                    .setTitle("تحديث متاح")
-                                    .setMessage("في نسخة جديدة من Raseel: v" + tag)
-                                    .setPositiveButton("تحديث", new android.content.DialogInterface.OnClickListener() { @Override public void onClick(android.content.DialogInterface d, int w) { openExternal(apkUrl); } })
-                                    .setNegativeButton("بعدين", null)
-                                    .show();
+                                // Mandatory update gate (owner order): newer version
+                                // blocks the app until updated; latest = no popup.
+                                if (updateDialog != null && updateDialog.isShowing()) return;
+                                updateDialog = new AlertDialog.Builder(MainActivity.this)
+                                    .setTitle("تحديث إجباري")
+                                    .setMessage("في نسخة جديدة من Raseel: v" + tag + "\nلازم تحدّث التطبيق عشان تكمل استخدام البرنامج.")
+                                    .setCancelable(false)
+                                    .setPositiveButton("تحديث دلوقتي", null)
+                                    .create();
+                                updateDialog.setCanceledOnTouchOutside(false);
+                                updateDialog.show();
+                                updateDialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                                    .setOnClickListener(new View.OnClickListener() {
+                                        @Override public void onClick(View v) {
+                                            openExternal(apkUrl);
+                                        }
+                                    });
                             } else if (manual) {
                                 Toast.makeText(MainActivity.this,
                                     "انت على آخر نسخة v" + VERSION, Toast.LENGTH_LONG).show();
@@ -304,6 +316,6 @@ public class MainActivity extends Activity {
         CookieManager.getInstance().flush();
         super.onPause();
     }
-    @Override protected void onResume() { super.onResume(); if (webView != null) webView.onResume(); }
+    @Override protected void onResume() { super.onResume(); if (webView != null) webView.onResume(); checkUpdate(false); }
     @Override protected void onDestroy() { if (webView != null) webView.destroy(); super.onDestroy(); }
 }
