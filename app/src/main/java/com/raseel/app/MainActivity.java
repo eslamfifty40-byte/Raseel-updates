@@ -33,7 +33,7 @@ import java.net.URL;
 
 public class MainActivity extends Activity {
     private static final String HOME = "https://raseel.pages.dev/";
-    private static final String VERSION = "1.0.1";
+    private static final String VERSION = "1.0.2";
     private static final String UPDATE_API =
         "https://api.github.com/repos/eslamfifty40-byte/Raseel-updates/releases/latest";
     private WebView webView;
@@ -43,8 +43,17 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        getWindow().setStatusBarColor(0xFF04241A);
-        getWindow().setNavigationBarColor(0xFF04241A);
+        // No splash/icon/blank screen on open (owner order): icon+name are
+        // launcher-only; dismiss the system splash instantly, straight to home.
+        if (Build.VERSION.SDK_INT >= 31) {
+            getSplashScreen().setOnExitAnimationListener(
+                new android.window.SplashScreen.OnExitAnimationListener() {
+                    @Override public void onSplashScreenExit(
+                            android.window.SplashScreenView view) { view.remove(); }
+                });
+        }
+        getWindow().setStatusBarColor(0xFF061711);
+        getWindow().setNavigationBarColor(0xFF061711);
         // targetSdk 35 draws edge-to-edge (behind status/nav bars), so the
         // real system insets must be applied as padding exactly once.
         if (Build.VERSION.SDK_INT >= 30)
@@ -52,7 +61,7 @@ public class MainActivity extends Activity {
 
         final LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(0xFF04241A);
+        root.setBackgroundColor(0xFF061711);
         root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
             @Override public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
                 int left, top, right, bottom;
@@ -76,7 +85,7 @@ public class MainActivity extends Activity {
         });
 
         webView = new WebView(this);
-        webView.setBackgroundColor(0xFF04241A);
+        webView.setBackgroundColor(0xFF061711);
         root.addView(webView, new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
@@ -87,7 +96,7 @@ public class MainActivity extends Activity {
         versionBar.setGravity(Gravity.CENTER);
         int padV = Math.round(8 * getResources().getDisplayMetrics().density);
         versionBar.setPadding(0, padV, 0, padV);
-        versionBar.setBackgroundColor(0xFF04241A);
+        versionBar.setBackgroundColor(0xFF061711);
         versionBar.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { checkUpdate(true); }
         });

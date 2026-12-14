@@ -3,10 +3,10 @@
     <style name="AppTheme" parent="android:Theme.NoTitleBar">
         <item name="android:windowBackground">@drawable/splash_bg</item>
         <item name="android:windowDisablePreview">true</item>
-        <item name="android:statusBarColor">#04241A</item>
-        <item name="android:navigationBarColor">#04241A</item>
-        <item name="android:windowSplashScreenBackground">#04241A</item>
+        <item name="android:statusBarColor">#061711</item>
+        <item name="android:navigationBarColor">#061711</item>
+        <item name="android:windowSplashScreenBackground">#061711</item>
         <item name="android:windowSplashScreenAnimatedIcon">@drawable/splash_empty</item>
-        <item name="android:windowSplashScreenIconBackgroundColor">#04241A</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">#061711</item>
     </style>
 </resources>
