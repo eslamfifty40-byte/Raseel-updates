@@ -11,6 +11,8 @@ import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.Message;
 import android.view.Gravity;
 import android.view.WindowInsets;
@@ -20,10 +22,15 @@ import android.webkit.DownloadListener;
 import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
+import android.webkit.RenderProcessGoneDetail;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.Button;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.ProgressBar;
@@ -41,7 +48,7 @@ import java.net.URL;
 
 public class MainActivity extends Activity {
     private static final String HOME = "https://raseel.pages.dev/";
-    private static final String VERSION = "1.0.6";
+    private static final String VERSION = "1.0.7";
     private static final String UPDATE_API =
         "https://api.github.com/repos/eslamfifty40-byte/Raseel-updates/releases/latest";
     private WebView webView;
@@ -50,6 +57,15 @@ public class MainActivity extends Activity {
     private AlertDialog updateDialog;
     private String suppressUrl; // https fallback we load ourselves: don't re-intercept
     private boolean installLaunched; // avoid double-launching the installer on resume
+    private LinearLayout loadingOverlay;
+    private TextView loadingText;
+    private Button retryButton;
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private boolean firstContentLoaded; // home content painted at least once
+    private boolean sessionChecked;     // native session mirror reconciled
+    private int blankRetries;
+    private int autoRetries;
+    private static int rendererCrashes;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -95,9 +111,53 @@ public class MainActivity extends Activity {
             }
         });
 
+        // Light paper background (the site's own colour): the first frame
+        // must never be a blank dark screen while the page loads.
+        root.setBackgroundColor(0xFFF4EFE7);
+        FrameLayout stage = new FrameLayout(this);
         webView = new WebView(this);
-        webView.setBackgroundColor(0xFF061711);
-        root.addView(webView, new LinearLayout.LayoutParams(
+        webView.setBackgroundColor(0xFFF4EFE7);
+        stage.addView(webView, new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        // Native loading/error overlay: visible until home content paints,
+        // with a real retry button if the load fails — never a dead blank.
+        loadingOverlay = new LinearLayout(this);
+        loadingOverlay.setOrientation(LinearLayout.VERTICAL);
+        loadingOverlay.setGravity(Gravity.CENTER);
+        loadingOverlay.setBackgroundColor(0xFFF4EFE7);
+        int pad = Math.round(24 * getResources().getDisplayMetrics().density);
+        loadingOverlay.setPadding(pad, pad, pad, pad);
+        ProgressBar spinner = new ProgressBar(this);
+        LinearLayout.LayoutParams spinLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        spinLp.gravity = Gravity.CENTER_HORIZONTAL;
+        spinLp.topMargin = pad;
+        loadingOverlay.addView(spinner, spinLp);
+        loadingText = new TextView(this);
+        loadingText.setText("بيفتح Raseel…");
+        loadingText.setTextColor(0xFF6F5A52);
+        loadingText.setTextSize(16);
+        loadingText.setGravity(Gravity.CENTER);
+        loadingOverlay.addView(loadingText);
+        retryButton = new Button(this);
+        retryButton.setText("حاول تاني");
+        retryButton.setVisibility(View.GONE);
+        retryButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                autoRetries = 0; blankRetries = 0;
+                showLoading("بيفتح Raseel…", false);
+                webView.loadUrl(HOME);
+                armWatchdog();
+            }
+        });
+        LinearLayout.LayoutParams retryLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        retryLp.gravity = Gravity.CENTER_HORIZONTAL;
+        retryLp.topMargin = pad;
+        loadingOverlay.addView(retryButton, retryLp);
+        stage.addView(loadingOverlay, new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        root.addView(stage, new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
         TextView versionBar = new TextView(this);
@@ -118,8 +178,10 @@ public class MainActivity extends Activity {
 
         WebSettings s = webView.getSettings();
         s.setJavaScriptEnabled(true);
-        s.setDomStorageEnabled(true);
+        s.setDomStorageEnabled(true); // localStorage holds the session: keep it
         s.setDatabaseEnabled(true);
+        s.setCacheMode(WebSettings.LOAD_DEFAULT); // never no-cache/incognito
+        s.setLoadsImagesAutomatically(true);
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setAllowFileAccess(true);
         s.setAllowContentAccess(true);
@@ -144,11 +206,47 @@ public class MainActivity extends Activity {
                 }});
             }
             @JavascriptInterface
+            public void saveSession(final String json) {
+                // Native mirror of the site's raseel_* localStorage keys.
+                // Runs on a bridge thread; SharedPreferences commit() is
+                // synchronous so the session survives an immediate kill.
+                saveSessionMirror(json);
+            }
+            @JavascriptInterface
             public void checkUpdate() {
                 runOnUiThread(new Runnable() { @Override public void run() { MainActivity.this.checkUpdate(true); }});
             }
         }, "RaseelNative");
         webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                if (!firstContentLoaded) showLoading("بيفتح Raseel…", false);
+            }
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                CookieManager.getInstance().flush();
+                if (!isRaseelHost(url)) { hideLoading(); return; }
+                reconcileSessionAndContent(view);
+            }
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest req,
+                                        WebResourceError error) {
+                if (req == null || !req.isForMainFrame()) return;
+                onMainFrameLoadFailed();
+            }
+            @Override
+            public void onReceivedHttpError(WebView view, WebResourceRequest req,
+                                            WebResourceResponse response) {
+                if (req == null || !req.isForMainFrame() || response == null) return;
+                if (response.getStatusCode() >= 500) onMainFrameLoadFailed();
+            }
+            @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                // Renderer died = blank screen forever unless we recover.
+                if (++rendererCrashes <= 2) { recreate(); return true; }
+                showLoading("حصلت مشكلة في العرض، دوس حاول تاني", true);
+                return true;
+            }
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
                 return handleUrl(req.getUrl().toString());
@@ -227,9 +325,201 @@ public class MainActivity extends Activity {
             }
         });
 
-        if (savedInstanceState != null) webView.restoreState(savedInstanceState);
-        else webView.loadUrl(HOME);
+        // Always load home explicitly. The old restoreState() path left a
+        // blank dark screen whenever state restore failed (nothing was
+        // ever loaded); the site itself restores the session/workspace
+        // from localStorage on every fresh load.
+        webView.loadUrl(HOME);
+        armWatchdog();
         checkUpdate(false);
+    }
+
+
+    // ---- Blank-screen guard + session persistence (owner bug v1.0.6) ----
+    // The site keeps the whole login in localStorage (raseel_verified,
+    // raseel_e164, raseel_session). Chromium flushes DOM storage lazily,
+    // so closing/killing the app could lose it and "log him out". Fix:
+    // mirror every raseel_* key into SharedPreferences (commit, not
+    // apply) the moment the page writes it, and restore it into
+    // localStorage on open if the WebView storage came back empty.
+    // Explicit logout removes the keys in-page, the hook below mirrors
+    // that removal immediately, so logout stays logout.
+    private static final String SESSION_PREFS = "raseel_session_mirror";
+    private static final String SNAPSHOT_JS =
+        "(function(){try{var o={};for(var i=0;i<localStorage.length;i++){" +
+        "var k=localStorage.key(i);if(k&&k.indexOf('raseel_')===0)" +
+        "o[k]=localStorage.getItem(k);}return JSON.stringify(o);}catch(e){return '{}';}})()";
+    private static final String HOOK_JS =
+        "(function(){if(window.__raseelHook)return;window.__raseelHook=1;" +
+        "var t=null;function snap(){clearTimeout(t);t=setTimeout(function(){" +
+        "try{var o={};for(var i=0;i<localStorage.length;i++){var k=localStorage.key(i);" +
+        "if(k&&k.indexOf('raseel_')===0)o[k]=localStorage.getItem(k);}" +
+        "if(window.RaseelNative&&RaseelNative.saveSession)" +
+        "RaseelNative.saveSession(JSON.stringify(o));}catch(e){}},250);}" +
+        "var si=Storage.prototype.setItem,ri=Storage.prototype.removeItem," +
+        "cl=Storage.prototype.clear;" +
+        "Storage.prototype.setItem=function(k,v){si.call(this,k,v);" +
+        "if(this===window.localStorage&&String(k).indexOf('raseel_')===0)snap();};" +
+        "Storage.prototype.removeItem=function(k){ri.call(this,k);" +
+        "if(this===window.localStorage&&String(k).indexOf('raseel_')===0)snap();};" +
+        "Storage.prototype.clear=function(){cl.call(this);" +
+        "if(this===window.localStorage)snap();};" +
+        "document.addEventListener('visibilitychange',function(){" +
+        "if(document.hidden)snap();});snap();})()";
+
+    private boolean isRaseelHost(String url) {
+        if (url == null) return false;
+        try {
+            String host = Uri.parse(url).getHost();
+            return host != null && (host.equals("raseel.pages.dev")
+                || host.equals("raseel-app.pages.dev"));
+        } catch (Exception e) { return false; }
+    }
+
+    private void saveSessionMirror(String json) {
+        if (json == null) return;
+        try {
+            JSONObject o = new JSONObject(json);
+            boolean loggedIn = "1".equals(o.optString("raseel_verified", ""))
+                || o.optString("raseel_session", "").length() > 0;
+            SharedPreferences.Editor ed =
+                getSharedPreferences(SESSION_PREFS, MODE_PRIVATE).edit();
+            if (loggedIn) ed.putString("keys", json);
+            else ed.remove("keys"); // explicit logout / signed out: forget it
+            ed.commit();
+        } catch (Exception e) { /* never crash on mirror */ }
+    }
+
+    private void reconcileSessionAndContent(final WebView view) {
+        view.evaluateJavascript(SNAPSHOT_JS, new ValueCallback<String>() {
+            @Override public void onReceiveValue(String value) {
+                String json = "{}";
+                try {
+                    if (value != null && !"null".equals(value))
+                        json = new org.json.JSONTokener(value).nextValue().toString();
+                } catch (Exception e) { json = "{}"; }
+                boolean pageLoggedIn = false;
+                try {
+                    JSONObject o = new JSONObject(json);
+                    pageLoggedIn = "1".equals(o.optString("raseel_verified", ""))
+                        || o.optString("raseel_session", "").length() > 0;
+                } catch (Exception e) { /* treat as signed out */ }
+                if (!sessionChecked) {
+                    sessionChecked = true;
+                    String backup = getSharedPreferences(SESSION_PREFS, MODE_PRIVATE)
+                        .getString("keys", null);
+                    if (!pageLoggedIn && backup != null && backup.length() > 2) {
+                        // WebView storage came back empty but we hold the
+                        // session: put it back and reload once so the site
+                        // opens straight into the account, no re-login.
+                        restoreSessionKeys(view, backup);
+                        return;
+                    }
+                }
+                saveSessionMirror(json);
+                view.evaluateJavascript(HOOK_JS, null);
+                checkContentPainted(view);
+            }
+        });
+    }
+
+    private void restoreSessionKeys(final WebView view, String backupJson) {
+        try {
+            JSONObject o = new JSONObject(backupJson);
+            StringBuilder js = new StringBuilder("(function(){try{");
+            java.util.Iterator<String> it = o.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                if (!k.startsWith("raseel_")) continue;
+                js.append("localStorage.setItem(").append(JSONObject.quote(k))
+                  .append(",").append(JSONObject.quote(o.optString(k, "")))
+                  .append(");");
+            }
+            js.append("}catch(e){}})()");
+            view.evaluateJavascript(js.toString(), new ValueCallback<String>() {
+                @Override public void onReceiveValue(String v) {
+                    showLoading("بيفتح Raseel…", false);
+                    view.loadUrl(HOME);
+                    armWatchdog();
+                }
+            });
+        } catch (Exception e) {
+            checkContentPainted(view);
+        }
+    }
+
+    private void checkContentPainted(final WebView view) {
+        view.evaluateJavascript(
+            "(function(){try{var t=(document.body&&document.body.innerText)||'';" +
+            "return t.replace(/\\s+/g,'').length;}catch(e){return -1;}})()",
+            new ValueCallback<String>() {
+                @Override public void onReceiveValue(String value) {
+                    int len = -1;
+                    try { len = Integer.parseInt(value.trim()); }
+                    catch (Exception e) { len = -1; }
+                    if (len >= 5) {
+                        firstContentLoaded = true;
+                        autoRetries = 0; blankRetries = 0;
+                        hideLoading();
+                    } else if (blankRetries < 2) {
+                        // Page "finished" but painted nothing: reload.
+                        blankRetries++;
+                        showLoading("بيفتح Raseel…", false);
+                        uiHandler.postDelayed(new Runnable() {
+                            @Override public void run() {
+                                if (webView != null) webView.loadUrl(HOME);
+                            }
+                        }, 800);
+                        armWatchdog();
+                    } else {
+                        showLoading("الصفحة ما ظهرتش، دوس حاول تاني", true);
+                    }
+                }
+            });
+    }
+
+    private void onMainFrameLoadFailed() {
+        if (firstContentLoaded) return; // keep showing current content
+        if (autoRetries < 3) {
+            autoRetries++;
+            showLoading("الاتصال بيحاول تاني…", false);
+            uiHandler.postDelayed(new Runnable() {
+                @Override public void run() {
+                    if (webView != null && !firstContentLoaded) {
+                        webView.loadUrl(HOME);
+                        armWatchdog();
+                    }
+                }
+            }, 2000L * autoRetries);
+        } else {
+            showLoading("مش قادر يوصل لـ Raseel، اتأكد من النت ودوس حاول تاني", true);
+        }
+    }
+
+    private void armWatchdog() {
+        uiHandler.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (!firstContentLoaded && loadingOverlay != null
+                        && loadingOverlay.getVisibility() == View.VISIBLE
+                        && retryButton.getVisibility() != View.VISIBLE) {
+                    // Still loading after 15s: offer retry instead of a
+                    // silent blank; the load itself keeps going.
+                    showLoading("التحميل بياخد وقت، استنى أو دوس حاول تاني", true);
+                }
+            }
+        }, 15000);
+    }
+
+    private void showLoading(String text, boolean showRetry) {
+        if (loadingOverlay == null) return;
+        loadingText.setText(text);
+        retryButton.setVisibility(showRetry ? View.VISIBLE : View.GONE);
+        loadingOverlay.setVisibility(View.VISIBLE);
+        loadingOverlay.bringToFront();
+    }
+
+    private void hideLoading() {
+        if (loadingOverlay != null) loadingOverlay.setVisibility(View.GONE);
     }
 
     // Deep links (owner bug 2026-12-14, v1.0.5): "ابعتها تيليجرام" toasted
@@ -762,12 +1052,33 @@ public class MainActivity extends Activity {
 
     @Override protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
-        if (webView != null) webView.saveState(out);
+        // No WebView state bundle: home always loads fresh and the site
+        // restores session/workspace from localStorage itself.
     }
     @Override protected void onPause() {
-        if (webView != null) webView.onPause();
+        // Persist session before anything else: snapshot localStorage into
+        // the native mirror (only after the open-time reconcile, so an
+        // empty wiped storage can never erase the backup) and flush
+        // cookies. Nothing here clears cache/storage/history: closing the
+        // app must never log the user out.
+        if (webView != null && sessionChecked && isRaseelHost(webView.getUrl())) {
+            webView.evaluateJavascript(SNAPSHOT_JS, new ValueCallback<String>() {
+                @Override public void onReceiveValue(String value) {
+                    try {
+                        if (value != null && !"null".equals(value))
+                            saveSessionMirror(
+                                new org.json.JSONTokener(value).nextValue().toString());
+                    } catch (Exception e) { /* mirror already saved by hook */ }
+                }
+            });
+        }
         CookieManager.getInstance().flush();
+        if (webView != null) webView.onPause();
         super.onPause();
+    }
+    @Override protected void onStop() {
+        CookieManager.getInstance().flush();
+        super.onStop();
     }
     @Override protected void onResume() {
         super.onResume();
@@ -783,5 +1094,17 @@ public class MainActivity extends Activity {
         if (!installLaunched) checkUpdate(false);
         installLaunched = false;
     }
-    @Override protected void onDestroy() { if (webView != null) webView.destroy(); super.onDestroy(); }
+    @Override protected void onDestroy() {
+        if (webView != null) {
+            // Detach then destroy the view only — WebView data (cookies,
+            // DOM storage, cache) is deliberately left untouched so the
+            // session survives close/reopen.
+            android.view.ViewParent parent = webView.getParent();
+            if (parent instanceof android.view.ViewGroup)
+                ((android.view.ViewGroup) parent).removeView(webView);
+            webView.destroy();
+            webView = null;
+        }
+        super.onDestroy();
+    }
 }

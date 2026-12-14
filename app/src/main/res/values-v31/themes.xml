@@ -5,8 +5,8 @@
         <item name="android:windowDisablePreview">true</item>
         <item name="android:statusBarColor">#061711</item>
         <item name="android:navigationBarColor">#061711</item>
-        <item name="android:windowSplashScreenBackground">#061711</item>
+        <item name="android:windowSplashScreenBackground">#F4EFE7</item>
         <item name="android:windowSplashScreenAnimatedIcon">@drawable/splash_empty</item>
-        <item name="android:windowSplashScreenIconBackgroundColor">#061711</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">#F4EFE7</item>
     </style>
 </resources>
