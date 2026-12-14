@@ -33,7 +33,7 @@ import java.net.URL;
 
 public class MainActivity extends Activity {
     private static final String HOME = "https://raseel.pages.dev/";
-    private static final String VERSION = "1.0.3";
+    private static final String VERSION = "1.0.4";
     private static final String UPDATE_API =
         "https://api.github.com/repos/eslamfifty40-byte/Raseel-updates/releases/latest";
     private WebView webView;
@@ -120,7 +120,7 @@ public class MainActivity extends Activity {
         s.setJavaScriptCanOpenWindowsAutomatically(true);
         s.setSupportMultipleWindows(false);
         String ua = s.getUserAgentString();
-        if (ua != null) s.setUserAgentString(ua.replace("; wv", ""));
+        if (ua != null) s.setUserAgentString(ua.replace("; wv", "") + " RaseelApp/" + VERSION);
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
         cm.setAcceptThirdPartyCookies(webView, true);

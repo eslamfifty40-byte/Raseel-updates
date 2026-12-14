@@ -1,7 +1,7 @@
 # Raseel — Android app
 
 WebView shell for https://raseel.pages.dev/ with full site functionality:
-login, invites, links, Telegram/WhatsApp deep links open in their apps,
+login, invites, updates section (latest version + download), Telegram/WhatsApp deep links open in their apps,
 file/image upload, microphone (voice recording) and camera permission,
 downloads, back navigation, visible version and in-app update check
 against this repo's Releases.
