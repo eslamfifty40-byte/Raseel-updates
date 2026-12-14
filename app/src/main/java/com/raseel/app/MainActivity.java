@@ -48,7 +48,7 @@ import java.net.URL;
 
 public class MainActivity extends Activity {
     private static final String HOME = "https://raseel.pages.dev/";
-    private static final String VERSION = "1.0.7";
+    private static final String VERSION = "1.0.8";
     private static final String UPDATE_API =
         "https://api.github.com/repos/eslamfifty40-byte/Raseel-updates/releases/latest";
     private WebView webView;
@@ -213,6 +213,13 @@ public class MainActivity extends Activity {
                 saveSessionMirror(json);
             }
             @JavascriptInterface
+            public void clearSession() {
+                // Explicit logout ONLY (site calls this from its logout
+                // button). No other path may erase the session mirror.
+                getSharedPreferences(SESSION_PREFS, MODE_PRIVATE)
+                    .edit().remove("keys").commit();
+            }
+            @JavascriptInterface
             public void checkUpdate() {
                 runOnUiThread(new Runnable() { @Override public void run() { MainActivity.this.checkUpdate(true); }});
             }
@@ -221,6 +228,22 @@ public class MainActivity extends Activity {
             @Override
             public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
                 if (!firstContentLoaded) showLoading("بيفتح Raseel…", false);
+                if (!sessionChecked && isRaseelHost(url)) {
+                    // Put the mirrored session back BEFORE the page's own
+                    // restore logic runs, so reopening lands straight in
+                    // the account with no sign-in flash or re-login.
+                    String backup = getSharedPreferences(SESSION_PREFS, MODE_PRIVATE)
+                        .getString("keys", null);
+                    if (backup != null && backup.length() > 2)
+                        injectSessionKeys(view, backup);
+                }
+            }
+            @Override
+            public void onPageCommitVisible(WebView view, String url) {
+                // First real paint: drop the loading overlay now instead
+                // of waiting for fonts/deferred scripts (hang on reopen).
+                firstContentLoaded = true;
+                hideLoading();
             }
             @Override
             public void onPageFinished(WebView view, String url) {
@@ -382,12 +405,62 @@ public class MainActivity extends Activity {
             JSONObject o = new JSONObject(json);
             boolean loggedIn = "1".equals(o.optString("raseel_verified", ""))
                 || o.optString("raseel_session", "").length() > 0;
-            SharedPreferences.Editor ed =
-                getSharedPreferences(SESSION_PREFS, MODE_PRIVATE).edit();
-            if (loggedIn) ed.putString("keys", json);
-            else ed.remove("keys"); // explicit logout / signed out: forget it
-            ed.commit();
+            // NEVER erase the mirror on a signed-out snapshot: a sign-in
+            // or OTP screen, a wiped WebView storage, or a transient
+            // empty read must not destroy the saved session (owner bug
+            // 2026-12-14: reopen asked for a new login). Only the
+            // explicit clearSession() bridge (logout button) erases it.
+            if (!loggedIn) return;
+            // Drop oversized values (e.g. avatar data URL) so the
+            // synchronous commit can never fail on size.
+            JSONObject clean = new JSONObject();
+            java.util.Iterator<String> it = o.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                String v = o.optString(k, "");
+                if (k.startsWith("raseel_") && v.length() <= 100000)
+                    clean.put(k, v);
+            }
+            // Merge over the previous mirror for the same account so a
+            // snapshot missing one key (e.g. session token) cannot lose it.
+            String prev = getSharedPreferences(SESSION_PREFS, MODE_PRIVATE)
+                .getString("keys", null);
+            if (prev != null) {
+                JSONObject old = new JSONObject(prev);
+                boolean sameAccount =
+                    clean.optString("raseel_own_code", "").length() == 0
+                    || clean.optString("raseel_own_code", "")
+                        .equals(old.optString("raseel_own_code", ""));
+                if (sameAccount) {
+                    java.util.Iterator<String> oi = old.keys();
+                    while (oi.hasNext()) {
+                        String k = oi.next();
+                        if (!clean.has(k)) clean.put(k, old.optString(k, ""));
+                    }
+                }
+            }
+            getSharedPreferences(SESSION_PREFS, MODE_PRIVATE).edit()
+                .putString("keys", clean.toString()).commit();
         } catch (Exception e) { /* never crash on mirror */ }
+    }
+
+    private void injectSessionKeys(WebView view, String backupJson) {
+        try {
+            JSONObject o = new JSONObject(backupJson);
+            StringBuilder js = new StringBuilder("(function(){try{");
+            java.util.Iterator<String> it = o.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                if (!k.startsWith("raseel_")) continue;
+                // Only fill gaps: never overwrite fresher page values.
+                js.append("if(!localStorage.getItem(").append(JSONObject.quote(k))
+                  .append("))localStorage.setItem(").append(JSONObject.quote(k))
+                  .append(",").append(JSONObject.quote(o.optString(k, "")))
+                  .append(");");
+            }
+            js.append("}catch(e){}})()");
+            view.evaluateJavascript(js.toString(), null);
+        } catch (Exception e) { /* reconcile path still covers it */ }
     }
 
     private void reconcileSessionAndContent(final WebView view) {
@@ -502,12 +575,12 @@ public class MainActivity extends Activity {
                 if (!firstContentLoaded && loadingOverlay != null
                         && loadingOverlay.getVisibility() == View.VISIBLE
                         && retryButton.getVisibility() != View.VISIBLE) {
-                    // Still loading after 15s: offer retry instead of a
+                    // Still loading after 8s: offer retry instead of a
                     // silent blank; the load itself keeps going.
                     showLoading("التحميل بياخد وقت، استنى أو دوس حاول تاني", true);
                 }
             }
-        }, 15000);
+        }, 8000);
     }
 
     private void showLoading(String text, boolean showRetry) {
@@ -843,6 +916,8 @@ public class MainActivity extends Activity {
     }
 
     private void checkUpdate(final boolean manual) {
+        getSharedPreferences("raseel_update", MODE_PRIVATE).edit()
+            .putLong("last_update_check", System.currentTimeMillis()).apply();
         new Thread(new Runnable() {
             @Override public void run() {
                 try {
@@ -1091,7 +1166,11 @@ public class MainActivity extends Activity {
             launchInstall();
             return; // installer is opening; mandatory check runs on next resume
         }
-        if (!installLaunched) checkUpdate(false);
+        if (!installLaunched) {
+            long last = prefs.getLong("last_update_check", 0);
+            if (System.currentTimeMillis() - last > 30 * 60 * 1000L)
+                checkUpdate(false);
+        }
         installLaunched = false;
     }
     @Override protected void onDestroy() {
