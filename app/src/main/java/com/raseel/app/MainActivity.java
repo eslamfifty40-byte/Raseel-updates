@@ -23,7 +23,12 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.ProgressBar;
 import android.widget.Toast;
+import android.webkit.JavascriptInterface;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.BufferedReader;
@@ -33,7 +38,7 @@ import java.net.URL;
 
 public class MainActivity extends Activity {
     private static final String HOME = "https://raseel.pages.dev/";
-    private static final String VERSION = "1.0.4";
+    private static final String VERSION = "1.0.5";
     private static final String UPDATE_API =
         "https://api.github.com/repos/eslamfifty40-byte/Raseel-updates/releases/latest";
     private WebView webView;
@@ -125,6 +130,19 @@ public class MainActivity extends Activity {
         cm.setAcceptCookie(true);
         cm.setAcceptThirdPartyCookies(webView, true);
 
+        webView.addJavascriptInterface(new Object() {
+            @JavascriptInterface
+            public void downloadUpdate(final String url) {
+                runOnUiThread(new Runnable() { @Override public void run() {
+                    if (url != null && url.endsWith(".apk")) downloadAndInstall(url);
+                    else MainActivity.this.checkUpdate(true);
+                }});
+            }
+            @JavascriptInterface
+            public void checkUpdate() {
+                runOnUiThread(new Runnable() { @Override public void run() { MainActivity.this.checkUpdate(true); }});
+            }
+        }, "RaseelNative");
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
@@ -171,7 +189,10 @@ public class MainActivity extends Activity {
         });
         webView.setDownloadListener(new DownloadListener() {
             @Override public void onDownloadStart(String url, String ua, String disp, String mime, long len) {
-                openExternal(url);
+                if (url != null && (url.toLowerCase().contains(".apk")
+                        || "application/vnd.android.package-archive".equals(mime)))
+                    downloadAndInstall(url);
+                else openExternal(url);
             }
         });
 
@@ -183,6 +204,7 @@ public class MainActivity extends Activity {
     private boolean handleUrl(String url) {
         if (url == null) return false;
         String u = url.toLowerCase();
+        if (u.contains(".apk")) { downloadAndInstall(url); return true; }
         boolean external = u.startsWith("tg:") || u.startsWith("whatsapp:")
             || u.startsWith("tel:") || u.startsWith("mailto:") || u.startsWith("sms:")
             || u.startsWith("intent:") || u.startsWith("market:")
@@ -272,7 +294,7 @@ public class MainActivity extends Activity {
                                 updateDialog.getButton(AlertDialog.BUTTON_POSITIVE)
                                     .setOnClickListener(new View.OnClickListener() {
                                         @Override public void onClick(View v) {
-                                            openExternal(apkUrl);
+                                            downloadAndInstall(apkUrl);
                                         }
                                     });
                             } else if (manual) {
@@ -287,6 +309,121 @@ public class MainActivity extends Activity {
                 }
             }
         }).start();
+    }
+
+
+    private boolean downloading = false;
+
+    // In-app update (owner order 2026-12-14): download the APK inside the
+    // program with progress, then prompt install. Never redirect to a
+    // browser/link.
+    private void downloadAndInstall(final String apkUrl) {
+        if (downloading) return;
+        downloading = true;
+        final ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        bar.setMax(100); bar.setProgress(0);
+        int pad = Math.round(24 * getResources().getDisplayMetrics().density);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(pad, pad, pad, pad);
+        final TextView label = new TextView(this);
+        label.setText("بيتحمّل التحديث جوه البرنامج… 0%");
+        box.addView(label);
+        box.addView(bar);
+        final AlertDialog dlg = new AlertDialog.Builder(this)
+            .setTitle("تحديث Raseel")
+            .setView(box)
+            .setCancelable(false)
+            .create();
+        dlg.setCanceledOnTouchOutside(false);
+        dlg.show();
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    File dir = new File(getCacheDir(), "update");
+                    if (!dir.exists()) dir.mkdirs();
+                    File out = new File(dir, "Raseel.apk");
+                    String url = apkUrl;
+                    HttpURLConnection c = null;
+                    for (int hop = 0; hop < 6; hop++) {
+                        c = (HttpURLConnection) new URL(url).openConnection();
+                        c.setInstanceFollowRedirects(false);
+                        c.setConnectTimeout(15000); c.setReadTimeout(30000);
+                        c.setRequestProperty("User-Agent", "RaseelApp/" + VERSION);
+                        int code = c.getResponseCode();
+                        if (code >= 300 && code < 400) {
+                            url = c.getHeaderField("Location");
+                            c.disconnect();
+                            continue;
+                        }
+                        if (code != 200) throw new Exception("HTTP " + code);
+                        break;
+                    }
+                    long total = c.getContentLengthLong();
+                    InputStream in = c.getInputStream();
+                    FileOutputStream fos = new FileOutputStream(out);
+                    byte[] buf = new byte[65536];
+                    long done = 0; int n; int lastPct = -1;
+                    while ((n = in.read(buf)) > 0) {
+                        fos.write(buf, 0, n);
+                        done += n;
+                        if (total > 0) {
+                            final int pct = (int) (done * 100 / total);
+                            if (pct != lastPct) {
+                                lastPct = pct;
+                                runOnUiThread(new Runnable() { @Override public void run() {
+                                    bar.setProgress(pct);
+                                    label.setText("بيتحمّل التحديث جوه البرنامج… " + pct + "%");
+                                }});
+                            }
+                        }
+                    }
+                    fos.close(); in.close(); c.disconnect();
+                    if (out.length() < 100000) throw new Exception("apk too small");
+                    runOnUiThread(new Runnable() { @Override public void run() {
+                        downloading = false;
+                        dlg.dismiss();
+                        promptInstall();
+                    }});
+                } catch (final Exception e) {
+                    runOnUiThread(new Runnable() { @Override public void run() {
+                        downloading = false;
+                        dlg.dismiss();
+                        Toast.makeText(MainActivity.this,
+                            "التحميل ما كملش، جرّب تاني", Toast.LENGTH_LONG).show();
+                    }});
+                }
+            }
+        }).start();
+    }
+
+    private void promptInstall() {
+        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+            new AlertDialog.Builder(this)
+                .setTitle("تثبيت التحديث")
+                .setMessage("التحديث اتحمّل جوه البرنامج. اسمح بتثبيت التطبيقات من Raseel مرة واحدة وبعدين ارجع دوس تحديث.")
+                .setCancelable(false)
+                .setPositiveButton("اسمح", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface d, int w) {
+                        try {
+                            startActivity(new Intent(
+                                android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:" + getPackageName())));
+                        } catch (Exception e) { }
+                    }
+                })
+                .show();
+            return;
+        }
+        try {
+            Uri uri = Uri.parse("content://com.raseel.app.updateprovider/Raseel.apk");
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(uri, "application/vnd.android.package-archive");
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Exception e) {
+            Toast.makeText(this, "مش قادر يفتح التثبيت", Toast.LENGTH_LONG).show();
+        }
     }
 
     private boolean newer(String a, String b) {
