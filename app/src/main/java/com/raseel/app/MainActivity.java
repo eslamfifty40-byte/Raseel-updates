@@ -10,6 +10,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.Gravity;
+import android.view.WindowInsets;
 import android.view.View;
 import android.webkit.CookieManager;
 import android.webkit.DownloadListener;
@@ -32,7 +33,7 @@ import java.net.URL;
 
 public class MainActivity extends Activity {
     private static final String HOME = "https://raseel.pages.dev/";
-    private static final String VERSION = "1.0.0";
+    private static final String VERSION = "1.0.1";
     private static final String UPDATE_API =
         "https://api.github.com/repos/eslamfifty40-byte/Raseel-updates/releases/latest";
     private WebView webView;
@@ -44,12 +45,35 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         getWindow().setStatusBarColor(0xFF04241A);
         getWindow().setNavigationBarColor(0xFF04241A);
+        // targetSdk 35 draws edge-to-edge (behind status/nav bars), so the
+        // real system insets must be applied as padding exactly once.
+        if (Build.VERSION.SDK_INT >= 30)
+            getWindow().setDecorFitsSystemWindows(false);
 
-        LinearLayout root = new LinearLayout(this);
+        final LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(0xFF04241A);
-        int sbH = dimen("status_bar_height");
-        root.setPadding(0, sbH, 0, 0);
+        root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+            @Override public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                int left, top, right, bottom;
+                if (Build.VERSION.SDK_INT >= 30) {
+                    android.graphics.Insets bars = insets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                    android.graphics.Insets ime = insets.getInsets(WindowInsets.Type.ime());
+                    left = bars.left; top = bars.top; right = bars.right;
+                    bottom = Math.max(bars.bottom, ime.bottom);
+                } else {
+                    left = insets.getSystemWindowInsetLeft();
+                    top = insets.getSystemWindowInsetTop();
+                    right = insets.getSystemWindowInsetRight();
+                    bottom = insets.getSystemWindowInsetBottom();
+                }
+                // WebView fills everything between the bars; the version bar
+                // sits fully above the navigation/gesture bar (and keyboard).
+                v.setPadding(left, top, right, bottom);
+                return insets.consumeSystemWindowInsets(); // CONSUMED needs API 30; minSdk is 24
+            }
+        });
 
         webView = new WebView(this);
         webView.setBackgroundColor(0xFF04241A);
@@ -61,7 +85,8 @@ public class MainActivity extends Activity {
         versionBar.setTextColor(0xFFD4AF37);
         versionBar.setTextSize(12);
         versionBar.setGravity(Gravity.CENTER);
-        versionBar.setPadding(0, 10, 0, 10 + dimen("navigation_bar_height") / 2);
+        int padV = Math.round(8 * getResources().getDisplayMetrics().density);
+        versionBar.setPadding(0, padV, 0, padV);
         versionBar.setBackgroundColor(0xFF04241A);
         versionBar.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { checkUpdate(true); }
@@ -69,6 +94,7 @@ public class MainActivity extends Activity {
         root.addView(versionBar, new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         setContentView(root);
+        root.requestApplyInsets();
 
         WebSettings s = webView.getSettings();
         s.setJavaScriptEnabled(true);
@@ -142,11 +168,6 @@ public class MainActivity extends Activity {
         if (savedInstanceState != null) webView.restoreState(savedInstanceState);
         else webView.loadUrl(HOME);
         checkUpdate(false);
-    }
-
-    private int dimen(String name) {
-        int id = getResources().getIdentifier(name, "dimen", "android");
-        return id > 0 ? getResources().getDimensionPixelSize(id) : 0;
     }
 
     private boolean handleUrl(String url) {
